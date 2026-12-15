@@ -69,6 +69,33 @@
            border-radius: var(--radius); }
   .banner { margin-top: 20px; padding: 10px 14px; border: 1px solid var(--warn); color: var(--warn);
             border-radius: var(--radius); }
+
+  /* Rollouts: start a rollout and follow it */
+  .rollout-start { display: flex; gap: var(--gap); flex-wrap: wrap; align-items: flex-end;
+                   background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+                   padding: 14px 16px; }
+  .rollout-start .field { display: flex; flex-direction: column; gap: 6px; }
+  .rollout-start label { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--mist); }
+  .rollout-start select { background: var(--night); color: var(--frost); border: 1px solid var(--line);
+                          border-radius: 6px; padding: 7px 10px; font: 14px var(--sans); min-width: 170px; }
+  .rollout-start select[multiple] { min-width: 240px; }
+  .rollout-start button { background: var(--ice); color: var(--night); border: 0; border-radius: 6px;
+                          padding: 9px 16px; font: 600 14px var(--sans); letter-spacing: .02em; cursor: pointer; }
+  .rollout-start button:hover { filter: brightness(1.1); }
+  .rollout-start button:disabled { opacity: .5; cursor: default; }
+  #rollouts { margin-top: var(--gap); }
+  #rollout-detail { margin-top: var(--gap); }
+  tr.selectable { cursor: pointer; }
+  tr.selectable:hover td { background: rgba(94, 200, 242, .07); }
+  tr.selected td { background: rgba(94, 200, 242, .13); }
+  .detail-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .detail-head b { font: 600 18px/1.2 var(--sans); }
+  .detail { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+            padding: 14px 16px; }
+  .detail dl { display: grid; grid-template-columns: auto auto; gap: 2px 10px; margin: 0 0 12px;
+               font-size: 13px; justify-content: start; }
+  .detail dt { color: var(--mist); }
+  .detail dd { margin: 0; text-align: left; font-family: var(--mono); }
 </style>
 </head>
 <body>
@@ -85,6 +112,22 @@
 
   <h2>Maintenance requests</h2>
   <div id="maintenance"></div>
+
+  <h2>Rollouts</h2>
+  <div class="banner" id="rollout-error" hidden></div>
+  <div class="rollout-start" id="rollout-start">
+    <div class="field">
+      <label for="rollout-version">Version</label>
+      <select id="rollout-version"></select>
+    </div>
+    <div class="field">
+      <label for="rollout-freezers">Freezers (none selected = all not on the version)</label>
+      <select id="rollout-freezers" multiple size="5"></select>
+    </div>
+    <button id="rollout-go" type="button">Start rollout</button>
+  </div>
+  <div id="rollouts"></div>
+  <div id="rollout-detail"></div>
 </main>
 <script>
 const el = (tag, cls, text) => {
@@ -157,10 +200,188 @@ async function refresh() {
       figure("Offline", summary.offline), figure("Alarms", summary.alarms), figure("Software", software));
     document.getElementById("cards").replaceChildren(...freezers.map(card));
     document.getElementById("maintenance").replaceChildren(maintenanceTable(decisions));
+    await refreshRollouts();
   } catch (problem) {
     document.getElementById("synced").textContent = "service not reachable";
   }
 }
+
+// -- Rollouts ----------------------------------------------------------------------------
+
+// How a rollout freezer state maps to a `.tag` colour: done → ok, in flight → warn, else off.
+const freezerTag = {
+  installed: ["ok", "installed"],
+  sent: ["warn", "sent"],
+  downloading: ["warn", "downloading"],
+  installing: ["warn", "installing"],
+  pending: ["off", "pending"],
+};
+
+let selectedRollout = null;   // rollout id the detail panel follows, if any
+
+function stateTag(state) {
+  const [cls, text] = freezerTag[state] || ["off", state];
+  return el("span", "tag " + cls, text);
+}
+
+async function detailOf(id) {
+  const rollout = await fetch("/rollouts/" + id).then(r => r.json());
+  return rollout.freezers ? rollout : { ...rollout, freezers: [] };
+}
+
+async function countsFor(rollout) {
+  // The list may or may not carry freezers; fall back to the detail call.
+  const freezers = rollout.freezers || (await detailOf(rollout.id)).freezers;
+  const installed = freezers.filter(f => f.state === "installed").length;
+  return { installed, total: freezers.length };
+}
+
+function rolloutTable(rollouts) {
+  if (!rollouts.length) return el("div", "empty", "No rollouts yet.");
+  const table = el("table");
+  const head = el("tr");
+  ["Version", "State", "Created", "Finished", "Freezers"].forEach(t => head.append(el("th", "", t)));
+  table.append(head);
+  for (const rollout of rollouts) {
+    const row = el("tr", "selectable" + (rollout.id === selectedRollout ? " selected" : ""));
+    row.dataset.id = rollout.id;
+    const done = rollout.counts ? `${rollout.counts.installed} / ${rollout.counts.total}` : "…";
+    row.append(
+      el("td", "num", rollout.version),
+      el("td", "", null),
+      el("td", "num", clock(rollout.created_at)),
+      el("td", "num", rollout.finished_at ? clock(rollout.finished_at) : "–"),
+      el("td", "num", done));
+    row.children[1].append(stateTag(rollout.state));
+    row.addEventListener("click", () => { selectedRollout = rollout.id; refreshRollouts(); });
+    table.append(row);
+  }
+  return table;
+}
+
+async function detailPanel(names) {
+  if (selectedRollout === null) return el("div", "empty", "Select a rollout to see its freezers.");
+  let rollout;
+  try {
+    rollout = await detailOf(selectedRollout);
+  } catch (problem) {
+    return el("div", "empty", "Rollout " + selectedRollout + " is no longer available.");
+  }
+  const box = el("div", "detail");
+  const head = el("div", "detail-head");
+  head.append(el("b", "", "Rollout " + rollout.id), el("span", "num", rollout.version),
+              stateTag(rollout.state));
+  const facts = el("dl");
+  const fact = (label, value) => facts.append(el("dt", "", label), el("dd", "", value));
+  fact("Created", clock(rollout.created_at));
+  fact("Finished", rollout.finished_at ? clock(rollout.finished_at) : "–");
+  box.append(head, facts);
+
+  const table = el("table");
+  const headRow = el("tr");
+  ["Freezer", "State"].forEach(t => headRow.append(el("th", "", t)));
+  table.append(headRow);
+  for (const freezer of rollout.freezers) {
+    const row = el("tr");
+    const name = names[freezer.freezer_id] || freezer.freezer_id;
+    row.append(el("td", "", `${name} (${freezer.freezer_id})`), el("td", "", null));
+    row.children[1].append(stateTag(freezer.state));
+    table.append(row);
+  }
+
+  const wrap = el("div");
+  wrap.append(box, table);
+  return wrap;
+}
+
+function installableSelect(software) {
+  const select = document.getElementById("rollout-version");
+  const previous = select.value;
+  select.replaceChildren(...software.map(s => {
+    const option = el("option", "", s.notes ? `${s.version} — ${s.notes}` : s.version);
+    option.value = s.version;
+    return option;
+  }));
+  if ([...select.options].some(o => o.value === previous)) select.value = previous;
+  return select;
+}
+
+function freezerSelect(freezers) {
+  const select = document.getElementById("rollout-freezers");
+  const previous = [...select.selectedOptions].map(o => o.value);
+  select.replaceChildren(...freezers.map(f => {
+    const option = el("option", "", `${f.name} (${f.software_version})`);
+    option.value = f.id;
+    return option;
+  }));
+  for (const option of select.options) if (previous.includes(option.value)) option.selected = true;
+  return select;
+}
+
+function showRolloutError(message) {
+  const banner = document.getElementById("rollout-error");
+  banner.hidden = !message;
+  banner.textContent = message || "";
+}
+
+function refusalMessage(problem, status) {
+  // FastAPI says `{"detail": "..."}` for HTTPException, and `{"detail": [{...}]}` for validation.
+  const detail = problem && problem.detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) return detail.map(d => d.msg || "invalid request").join("; ");
+  return `The rollout was refused (${status}).`;
+}
+
+async function startRollout() {
+  const version = document.getElementById("rollout-version").value;
+  const freezer_ids = [...document.getElementById("rollout-freezers").selectedOptions].map(o => o.value);
+  if (!version) { showRolloutError("Choose a version to roll out."); return; }
+  const button = document.getElementById("rollout-go");
+  button.disabled = true;
+  showRolloutError("");
+  try {
+    const body = freezer_ids.length ? { version, freezer_ids } : { version };
+    const response = await fetch("/rollouts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      showRolloutError(refusalMessage(problem, response.status));
+      return;
+    }
+    const rollout = await response.json();
+    selectedRollout = rollout.id;
+    await refreshRollouts();
+  } catch (problem) {
+    showRolloutError("The service did not answer the rollout request.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function refreshRollouts() {
+  let software, rollouts;
+  try {
+    [software, rollouts] = await Promise.all(
+      ["/software", "/rollouts"].map(u => fetch(u).then(r => r.json())));
+  } catch (problem) {
+    document.getElementById("rollouts").replaceChildren(el("div", "empty", "Rollouts are not available."));
+    return;
+  }
+  installableSelect(software);
+  const freezers = await fetch("/freezers").then(r => r.json());
+  freezerSelect(freezers);
+  const names = Object.fromEntries(freezers.map(f => [f.id, f.name]));
+  rollouts = await Promise.all(rollouts.map(async r => ({ ...r, counts: await countsFor(r) })));
+  if (selectedRollout === null && rollouts.length) selectedRollout = rollouts[0].id;
+  document.getElementById("rollouts").replaceChildren(rolloutTable(rollouts));
+  document.getElementById("rollout-detail").replaceChildren(await detailPanel(names));
+}
+
+document.getElementById("rollout-go").addEventListener("click", startRollout);
+
 refresh();
 setInterval(refresh, 3000);
 </script>
