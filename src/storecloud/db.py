@@ -1,7 +1,20 @@
 """Persistence (SQLAlchemy; SQLite by default). Timestamps are Unix seconds (UTC)."""
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, Float, ForeignKey, Integer, String, UniqueConstraint, create_engine, func, select
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Engine,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+    create_engine,
+    event,
+    func,
+    select,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.pool import StaticPool
 
@@ -81,42 +94,75 @@ class RolloutFreezer(Base):
     state: Mapped[str] = mapped_column(String(16))          # pending | sent | downloading | installing | installed
 
 
+def tune_sqlite(engine: Engine) -> None:
+    """SQLite: WAL journal and NORMAL sync, applied to every connection.
+
+    SQLite's defaults (`journal_mode=delete`, `synchronous=FULL`) fsync once per commit. The
+    worker commits many rows per pass (ten freezer states, their readings, each rollout freezer),
+    so on a slow filesystem a pass costs seconds and no rollout step lands inside the acceptance
+    stall window. WAL keeps a commit durable across a process crash — only an OS crash can lose
+    the last commits — at a fraction of the cost, which is what this single-process service wants.
+    A no-op for in-memory databases, where WAL does not apply.
+    """
+    @event.listens_for(engine, "connect")
+    def _set_pragmas(dbapi_connection: Any, connection_record: Any) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.close()
+
+
 class Database:
     def __init__(self, url: str):
         options: dict[str, Any] = {"connect_args": {"check_same_thread": False}} if url.startswith("sqlite") else {}
         if url in ("sqlite://", "sqlite:///:memory:"):
             options["poolclass"] = StaticPool  # one shared in-memory database
         self.engine = create_engine(url, **options)
+        if url.startswith("sqlite"):
+            tune_sqlite(self.engine)   # before the first connection, so create_all sees it too
         Base.metadata.create_all(self.engine)
 
     def session(self) -> Session:
         return Session(self.engine, expire_on_commit=False)
 
-    def save_freezer(self, state: FreezerState) -> None:
-        with self.session() as session, session.begin():
-            freezer = session.get(Freezer, state.id)
-            if freezer is None:
-                freezer = Freezer(id=state.id)
-                session.add(freezer)
-            freezer.name = state.name
-            freezer.online = state.online
-            freezer.last_seen = state.last_seen.timestamp()
-            freezer.software_version = state.software_version
-            freezer.temperature_c = state.temperature_c
-            freezer.setpoint_c = state.setpoint_c
-            freezer.door_open = state.door_open
-            freezer.defrosting = state.defrosting
+    @staticmethod
+    def _upsert_freezer(session: Session, state: FreezerState) -> None:
+        freezer = session.get(Freezer, state.id)
+        if freezer is None:
+            freezer = Freezer(id=state.id)
+            session.add(freezer)
+        freezer.name = state.name
+        freezer.online = state.online
+        freezer.last_seen = state.last_seen.timestamp()
+        freezer.software_version = state.software_version
+        freezer.temperature_c = state.temperature_c
+        freezer.setpoint_c = state.setpoint_c
+        freezer.door_open = state.door_open
+        freezer.defrosting = state.defrosting
 
-    def add_readings(self, freezer_id: str, readings: list[StoreReading]) -> None:
-        """Adds readings newer than the newest one stored for this freezer."""
-        newest = self.newest_reading_ts(freezer_id)
+    @staticmethod
+    def _add_readings(session: Session, freezer_id: str, readings: list[StoreReading]) -> None:
+        """Adds the readings newer than the newest one already stored for this freezer."""
+        newest = session.scalar(select(func.max(Reading.ts)).where(Reading.freezer_id == freezer_id))
+        for reading in readings:
+            if newest is None or reading.ts.timestamp() > newest:
+                session.add(Reading(
+                    freezer_id=freezer_id, ts=reading.ts.timestamp(), temperature_c=reading.temperature_c,
+                    setpoint_c=reading.setpoint_c, door_open=reading.door_open, defrosting=reading.defrosting,
+                ))
+
+    def save_sync(self, states: list[FreezerState], readings: dict[str, list[StoreReading]]) -> None:
+        """One transaction for a whole sync pass: every freezer state and its new readings.
+
+        A pass used to commit once per freezer and once more for its readings — twenty fsyncs on
+        an overlay filesystem, seconds of the poll interval, and so long between two rollout steps
+        that the acceptance stall guard fired (see `docs/architecture.md`). One commit keeps the
+        pass cheap and the database consistent: a reader never sees a freezer without its readings.
+        """
         with self.session() as session, session.begin():
-            for reading in readings:
-                if newest is None or reading.ts.timestamp() > newest:
-                    session.add(Reading(
-                        freezer_id=freezer_id, ts=reading.ts.timestamp(), temperature_c=reading.temperature_c,
-                        setpoint_c=reading.setpoint_c, door_open=reading.door_open, defrosting=reading.defrosting,
-                    ))
+            for state in states:
+                self._upsert_freezer(session, state)
+                self._add_readings(session, state.id, readings.get(state.id, []))
 
     def newest_reading_ts(self, freezer_id: str) -> float | None:
         with self.session() as session:
