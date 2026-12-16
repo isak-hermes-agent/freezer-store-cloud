@@ -217,21 +217,37 @@ const freezerTag = {
   pending: ["off", "pending"],
 };
 
+// How a rollout state maps to a `.tag` colour: still moving → warn, done → ok.
+const rolloutTag = { running: ["warn", "running"], completed: ["ok", "completed"] };
+
 let selectedRollout = null;   // rollout id the detail panel follows, if any
 
-function stateTag(state) {
-  const [cls, text] = freezerTag[state] || ["off", state];
+function stateTag(state, map = freezerTag) {
+  const [cls, text] = map[state] || ["off", state];
   return el("span", "tag " + cls, text);
 }
 
+function rolloutStateTag(state) {
+  return stateTag(state, rolloutTag);
+}
+
 async function detailOf(id) {
-  const rollout = await fetch("/rollouts/" + id).then(r => r.json());
+  const response = await fetch("/rollouts/" + id);
+  if (!response.ok) throw new Error("rollout " + id + " is no longer available");
+  const rollout = await response.json();
   return rollout.freezers ? rollout : { ...rollout, freezers: [] };
 }
 
 async function countsFor(rollout) {
-  // The list may or may not carry freezers; fall back to the detail call.
-  const freezers = rollout.freezers || (await detailOf(rollout.id)).freezers;
+  // The list carries freezers; fall back to the detail call if a shape ever omits them.
+  let freezers = rollout.freezers;
+  if (!freezers) {
+    try {
+      freezers = (await detailOf(rollout.id)).freezers;
+    } catch (problem) {
+      freezers = [];
+    }
+  }
   const installed = freezers.filter(f => f.state === "installed").length;
   return { installed, total: freezers.length };
 }
@@ -252,7 +268,7 @@ function rolloutTable(rollouts) {
       el("td", "num", clock(rollout.created_at)),
       el("td", "num", rollout.finished_at ? clock(rollout.finished_at) : "–"),
       el("td", "num", done));
-    row.children[1].append(stateTag(rollout.state));
+    row.children[1].append(rolloutStateTag(rollout.state));
     row.addEventListener("click", () => { selectedRollout = rollout.id; refreshRollouts(); });
     table.append(row);
   }
@@ -270,7 +286,7 @@ async function detailPanel(names) {
   const box = el("div", "detail");
   const head = el("div", "detail-head");
   head.append(el("b", "", "Rollout " + rollout.id), el("span", "num", rollout.version),
-              stateTag(rollout.state));
+              rolloutStateTag(rollout.state));
   const facts = el("dl");
   const fact = (label, value) => facts.append(el("dt", "", label), el("dd", "", value));
   fact("Created", clock(rollout.created_at));
