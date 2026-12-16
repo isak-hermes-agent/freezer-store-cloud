@@ -10,10 +10,11 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from storecloud import rollout
 from storecloud.config import Settings
-from storecloud.db import Database, Freezer
+from storecloud.db import Database, Freezer, Rollout
 from storecloud.maintenance import Approver
 from storecloud.storeapi import Software, StoreApi, StoreApiError, http_client
 from storecloud.sync import sync_freezers
@@ -66,6 +67,27 @@ class DecisionOut(BaseModel):
     decided_at: datetime
 
 
+class RolloutBody(BaseModel):
+    """The body of `POST /rollouts`. Only `version` is required."""
+
+    version: str
+    freezer_ids: list[str] | None = Field(default=None, min_length=1)
+
+
+class RolloutFreezerOut(BaseModel):
+    freezer_id: str
+    state: Literal["pending", "sent", "downloading", "installing", "installed"]
+
+
+class RolloutOut(BaseModel):
+    id: int
+    version: str
+    state: Literal["running", "completed"]
+    created_at: datetime
+    finished_at: datetime | None
+    freezers: list[RolloutFreezerOut]
+
+
 def _utc(seconds: float) -> datetime:
     return datetime.fromtimestamp(seconds, UTC)
 
@@ -86,8 +108,9 @@ class Worker:
         try:
             if self.store_name is None:
                 self.store_name = self.api.store().name
-            sync_freezers(self.api, self.db)
+            states = sync_freezers(self.api, self.db)
             self.approver.run_once()
+            rollout.run_once(self.api, self.db, self.clock(), states)
             self.last_sync, self.error = self.clock(), None
         except Exception as error:  # noqa: BLE001 - the loop must survive any failed pass
             self.error = str(error)
@@ -192,6 +215,42 @@ def create_app(settings: Settings | None = None, store_api: StoreApi | None = No
                             technician=d.technician, decision=d.decision, reason=d.reason,
                             decided_at=_utc(d.decided_at))
                 for d in db.decisions(limit)]
+
+    def rollout_out(item: Rollout) -> RolloutOut:
+        freezers = [RolloutFreezerOut(freezer_id=f.freezer_id, state=f.state)
+                    for f in db.rollout_freezers(item.id)]
+        return RolloutOut(id=item.id, version=item.version, state=item.state, created_at=_utc(item.created_at),
+                          finished_at=_utc(item.finished_at) if item.finished_at is not None else None,
+                          freezers=freezers)
+
+    @app.post("/rollouts", status_code=201)
+    def start_rollout(body: RolloutBody) -> RolloutOut:
+        """Start a rollout: the freezers to bring to `version`, in the order given.
+
+        Refusals, in this order: `404` when the version is not installable, `422` when a
+        freezer id is unknown, `409` when another rollout is running.
+        """
+        if body.version not in {s.version for s in api.software()}:
+            raise HTTPException(404, f"software {body.version} cannot be installed")
+        freezer_ids = body.freezer_ids if body.freezer_ids is not None else rollout.default_freezers(db, body.version)
+        known = {f.id for f in db.freezers()}
+        if any(freezer_id not in known for freezer_id in freezer_ids):
+            raise HTTPException(422, "unknown freezer")
+        if db.running_rollout() is not None:
+            raise HTTPException(409, "another rollout is running")
+        return rollout_out(db.create_rollout(body.version, freezer_ids, clock()))
+
+    @app.get("/rollouts")
+    def list_rollouts() -> list[RolloutOut]:
+        """The rollouts, newest first."""
+        return [rollout_out(r) for r in db.rollouts()]
+
+    @app.get("/rollouts/{rollout_id}")
+    def get_rollout(rollout_id: int) -> RolloutOut:
+        item = db.rollout(rollout_id)
+        if item is None:
+            raise HTTPException(404, "unknown rollout")
+        return rollout_out(item)
 
     @app.get("/", include_in_schema=False)
     def dashboard() -> FileResponse:
