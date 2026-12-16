@@ -74,3 +74,63 @@ def test_software_is_passed_through(client):
 def test_health_and_dashboard(client):
     assert client.get("/health").json() == {"status": "ok"}
     assert "<html" in client.get("/").text
+
+
+# -- rollouts over the HTTP API ----------------------------------------------------------
+
+
+def test_start_rollout_answers_201_with_the_rollout(worker, client):
+    worker.run_once()
+    response = client.post("/rollouts", json={"version": "2.0.0"})
+    assert response.status_code == 201
+    rollout = response.json()
+    assert (rollout["version"], rollout["state"], rollout["finished_at"]) == ("2.0.0", "running", None)
+    assert [f["freezer_id"] for f in rollout["freezers"]] == [f"frys-{n:02d}" for n in range(1, 11)]
+    assert {f["state"] for f in rollout["freezers"]} == {"pending"}
+    assert client.get(f"/rollouts/{rollout['id']}").json() == rollout
+
+
+def test_start_rollout_with_chosen_freezers(worker, client):
+    worker.run_once()
+    rollout = client.post("/rollouts", json={"version": "2.0.0",
+                                             "freezer_ids": ["frys-04", "frys-02"]}).json()
+    assert [f["freezer_id"] for f in rollout["freezers"]] == ["frys-04", "frys-02"]
+
+
+def test_rollout_refusals(worker, client):
+    worker.run_once()
+    assert client.post("/rollouts", json={"version": "9.9.9"}).status_code == 404
+    assert client.post("/rollouts", json={"version": "2.0.0", "freezer_ids": ["frys-99"]}).status_code == 422
+    assert client.post("/rollouts", json={}).status_code == 422
+    assert client.get("/rollouts/999").status_code == 404
+    assert client.get("/rollouts").json() == []
+
+
+def test_only_one_rollout_runs_at_a_time(worker, client):
+    worker.run_once()
+    assert client.post("/rollouts", json={"version": "2.0.0"}).status_code == 201
+    assert client.post("/rollouts", json={"version": "2.0.0", "freezer_ids": ["frys-01"]}).status_code == 409
+
+
+def test_rollouts_are_listed_newest_first(worker, client, clock):
+    worker.run_once()
+    first = client.post("/rollouts", json={"version": "2.0.0", "freezer_ids": ["frys-01"]}).json()
+    for _ in range(8):   # run the first rollout to completion
+        worker.run_once()
+        clock.advance(21)
+    second = client.post("/rollouts", json={"version": "2.0.0", "freezer_ids": ["frys-02"]}).json()
+    assert [r["id"] for r in client.get("/rollouts").json()] == [second["id"], first["id"]]
+
+
+def test_rollout_freezer_states_move_over_passes(worker, client, clock):
+    worker.run_once()
+    rollout = client.post("/rollouts", json={"version": "2.0.0", "freezer_ids": ["frys-01"]}).json()
+    seen = []
+    for _ in range(6):
+        worker.run_once()
+        seen.append(client.get(f"/rollouts/{rollout['id']}").json()["freezers"][0]["state"])
+        clock.advance(6)
+    assert seen[0] == "sent"
+    assert "downloading" in seen and "installing" in seen
+    assert seen[-1] == "installed"
+    assert client.get(f"/rollouts/{rollout['id']}").json()["state"] == "completed"
