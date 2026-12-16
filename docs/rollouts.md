@@ -41,10 +41,12 @@ Only one rollout runs at a time.
   is left out of the next default rollout even before the next sync catches up.
 - Answers `201` with the rollout (below).
 - `404` when the version is not installable (it is not in `GET /software`).
-- `422` when a freezer id is unknown, or `version` is missing.
+- `422` when a freezer id is unknown or repeated in `freezer_ids`, or `version` is missing.
 - `409` when another rollout is `running`.
 
 Validation order matters: the version (`404`) is checked before the freezer ids (`422`).
+The running check and the insert share one critical section, so two concurrent `POST`s
+leave exactly one `running` rollout (one `201`, the rest `409`).
 
 ### `GET /rollouts` and `GET /rollouts/{id}`
 
@@ -78,8 +80,9 @@ advances once per pass. The engine is reachable from the endpoints as
 
 `RolloutEngine.start(version, freezer_ids=None)` does the checks and persists the
 rollout (`running`, `created_at=clock()`, `finished_at=None`) with one ordered
-`pending` freezer row per id. It raises `UnknownVersion`, `UnknownFreezer` or
-`RolloutRunning`; `app.py` maps those to `404`, `422` and `409`.
+`pending` freezer row per id. It raises `UnknownVersion`, `UnknownFreezer`,
+`DuplicateFreezer` or `RolloutRunning`; `app.py` maps those to `404`, `422`, `422`
+and `409`.
 
 `RolloutEngine.run_once()` advances every running rollout one step and returns how
 many freezers changed state. For each freezer not yet `installed`:

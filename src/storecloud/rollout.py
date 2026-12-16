@@ -4,6 +4,7 @@ An operator starts a rollout; this engine carries it out in the background, one 
 pass, following each freezer `pending → sent → downloading → installing → installed`.
 """
 import logging
+import threading
 from collections.abc import Callable
 
 from storecloud.db import Database, Rollout
@@ -27,6 +28,10 @@ class UnknownFreezer(RolloutError):
     """A chosen freezer id is not a freezer of this store."""
 
 
+class DuplicateFreezer(RolloutError):
+    """A freezer id is named more than once in the rollout."""
+
+
 class RolloutRunning(RolloutError):
     """Another rollout is still running; only one runs at a time."""
 
@@ -36,22 +41,33 @@ class RolloutEngine:
 
     def __init__(self, api: StoreApi, db: Database, clock: Callable[[], float]) -> None:
         self.api, self.db, self.clock = api, db, clock
+        # The service is one process (docs/architecture.md) but FastAPI serves requests on a
+        # thread pool, so the check-then-create below must not interleave between two callers.
+        self._start_lock = threading.Lock()
 
     def start(self, version: str, freezer_ids: list[str] | None = None) -> Rollout:
         """Starts a rollout of `version`; `freezer_ids` defaults to the freezers not on it yet."""
-        if self.db.running_rollout() is not None:
-            raise RolloutRunning("another rollout is already running")
         installable = {software.version for software in self.api.software()}
         if version not in installable:
             raise UnknownVersion(f"software {version} cannot be installed")
-        if freezer_ids is None:
-            freezer_ids = [f.id for f in self.db.freezers() if f.software_version != version]
-        else:
-            known = {f.id for f in self.db.freezers()}
-            unknown = [freezer_id for freezer_id in freezer_ids if freezer_id not in known]
-            if unknown:
-                raise UnknownFreezer(f"no freezer {unknown[0]} in this store")
-        return self.db.create_rollout(version, freezer_ids, self.clock())
+        # Only one rollout runs at a time, and every read that decides that (and which freezers
+        # take part) shares the critical section with the insert. FastAPI serves requests on a
+        # thread pool, so without this two callers both see "no running rollout" and both create
+        # one; the single shared session would also read concurrently. The service is one
+        # process (docs/architecture.md), so a lock is enough.
+        with self._start_lock:
+            if freezer_ids is None:
+                freezer_ids = [f.id for f in self.db.freezers() if f.software_version != version]
+            else:
+                known = {f.id for f in self.db.freezers()}
+                unknown = [freezer_id for freezer_id in freezer_ids if freezer_id not in known]
+                if unknown:
+                    raise UnknownFreezer(f"no freezer {unknown[0]} in this store")
+                if len(set(freezer_ids)) != len(freezer_ids):
+                    raise DuplicateFreezer("a freezer is named more than once")
+            if self.db.running_rollout() is not None:
+                raise RolloutRunning("another rollout is already running")
+            return self.db.create_rollout(version, freezer_ids, self.clock())
 
     def run_once(self) -> int:
         """Advances every running rollout one step. Returns how many freezers advanced."""
