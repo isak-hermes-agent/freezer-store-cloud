@@ -33,7 +33,7 @@ except its own users, so it can run on a laptop.
 Every `POLL_INTERVAL_SECONDS` the `Worker` does one pass:
 
 1. `sync_freezers`: read all freezers, save their state, fetch the readings that
-   are newer than the newest one stored.
+   are newer than the newest one stored; all of it is written in one transaction.
 2. `Approver.run_once`: fetch the pending maintenance requests, decide each one,
    send the decision to the store API and record it.
 3. `RolloutEngine.run_once`: advance every running rollout one step — tell the
@@ -67,15 +67,11 @@ defrost warms it a little. Both are computed when the API is asked.
 ## The fake store
 
 `FakeStore` follows `docs/store-api.md`. Its state moves with a clock that is passed
-in, so unit tests control time. Its freezers have the habits of the real ones:
+in, so unit tests control time. Its freezers are well behaved: they are reachable and
+an install command succeeds.
 
-- `frys-07` is offline until some time after the first install command to the store.
-- `frys-03` fails its first install of each version (`checksum_mismatch`).
-- `frys-09` has its door open part of the time; `frys-05` defrosts for a while from
-  the first install command. Both answer `busy` meanwhile.
-
-Hooks for tests: `always_fail` and `force_offline` (sets of freezer ids),
-`enqueue_request` (a technician asks for maintenance) and `mint_pass`.
+Hooks for tests: `enqueue_request` (a technician asks for maintenance) and
+`mint_pass`.
 
 ## Design rules
 
@@ -87,6 +83,10 @@ Hooks for tests: `always_fail` and `force_offline` (sets of freezer ids),
 - `create_app(settings, store_api=...)` is how the acceptance tests start the
   service; keep that signature.
 - Timestamps are stored as Unix seconds in UTC and returned as ISO 8601.
+- The database is SQLite with `journal_mode=WAL` and `synchronous=NORMAL` (set on every
+  connection in `db.py`). A pass commits once for all of it (`Database.save_sync`): the
+  worker writes many rows per poll, and a commit per row made a pass seconds long on a
+  slow filesystem, long enough between two rollout steps to look stalled.
 
 ## Limits
 
