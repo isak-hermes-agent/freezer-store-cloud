@@ -1,8 +1,8 @@
 # Store cloud
 
 The cloud service of one store. It watches the store's ten freezers, keeps their
-temperature history, decides maintenance requests from service technicians and shows
-it all on a dashboard.
+temperature history, decides maintenance requests from service technicians, installs
+software on the freezers remotely and shows it all on a dashboard.
 
 The freezers are reached through the **store API** (`docs/store-api.md`). The service
 calls that API; nothing needs to reach the service from outside, so it runs on your
@@ -66,6 +66,31 @@ written.
 | `ALARM_ABOVE_C` | `-15` | Warmer than this is an alarm |
 | `DEFROST_ALARM_ABOVE_C` | `0` | The alarm limit while a freezer defrosts |
 
+## Remote software installation (rollouts)
+
+A **rollout** brings a set of freezers to one installable software version
+(`GET /software`). The service carries it out in the background; each freezer moves
+`pending → sent → downloading → installing → installed`, and the rollout is
+`completed` once every freezer is installed. See
+`docs/features/remote-software-installation.md`.
+
+Start one from the **rollout view** of the dashboard: pick a version, optionally pick
+freezers (default: every freezer not on that version) and press **Start rollout**. The
+same is available over HTTP:
+
+```bash
+# every freezer not yet on 2.0.0, in id order
+curl -X POST http://localhost:8000/rollouts -H 'content-type: application/json' \
+  -d '{"version": "2.0.0"}'
+
+# only these freezers, in this order
+curl -X POST http://localhost:8000/rollouts -H 'content-type: application/json' \
+  -d '{"version": "2.0.0", "freezer_ids": ["frys-04", "frys-02"]}'
+```
+
+Only one rollout runs at a time. `GET /rollouts` lists the rollouts, newest first, and
+`GET /rollouts/{id}` returns one with the state of each freezer.
+
 ## Commands
 
 | Command | Does |
@@ -84,9 +109,8 @@ None of them needs Docker or a network.
 `acceptance/` describes behaviour through the HTTP API of the service only.
 
 - `test_baseline.py` passes today and must keep passing.
-- `test_rollout.py` belongs to the feature in
-  `docs/features/remote-software-installation.md`. **It fails today: the feature is
-  not built yet.** The feature is done when it passes.
+- `test_rollout.py` covers the feature in
+  `docs/features/remote-software-installation.md` and passes with it.
 
 The fake store runs with short timings (an install takes about half a second), so a
 working rollout finishes in a few seconds. A test waiting on a rollout gives up as soon

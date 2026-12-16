@@ -6,8 +6,8 @@
 |---|---|
 | Freezers | Ten freezers in the store. They measure temperature, install software and carry out maintenance. |
 | Store API | The only way to reach the freezers (`docs/store-api.md`). Hosted elsewhere; not ours to change. |
-| Store cloud (`storecloud`) | This service. Reads the freezers through the store API, keeps their history, decides maintenance requests, serves an HTTP API and a dashboard. |
-| SQLite | Freezers, readings and maintenance decisions. |
+| Store cloud (`storecloud`) | This service. Reads the freezers through the store API, keeps their history, decides maintenance requests, carries out software rollouts, serves an HTTP API and a dashboard. |
+| SQLite | Freezers, readings, maintenance decisions and rollouts. |
 | Fake store (`storecloud.fakestore`) | A stand-in for freezers and store API, for development and tests. |
 
 The service only makes outgoing calls to the store API. Nothing calls the service
@@ -21,6 +21,7 @@ except its own users, so it can run on a laptop.
 | `storeapi.py` | Data shapes of the store API and `StoreApi`, one method per call. |
 | `db.py` | Tables and `Database`, the only code that touches SQLAlchemy sessions. |
 | `sync.py` | Copies freezer states and new readings from the store API to the database. |
+| `rollout.py` | Carries a running rollout out in the background, from the freezer states read this pass. |
 | `maintenance.py` | Decides pending maintenance requests: checks the technician pass and the request. |
 | `app.py` | `create_app`, the HTTP API, the dashboard and `Worker`, the background loop. |
 | `static/index.html` | The dashboard: one page that reads the HTTP API. |
@@ -35,6 +36,11 @@ Every `POLL_INTERVAL_SECONDS` the `Worker` does one pass:
    are newer than the newest one stored.
 2. `Approver.run_once`: fetch the pending maintenance requests, decide each one,
    send the decision to the store API and record it.
+3. `rollout.run_once`: advance the running rollout, using the freezer states just
+   read. Each pending freezer is told to install the rollout's version; every other
+   freezer follows the install the store API reports for it, moving
+   `pending → sent → downloading → installing → installed`. The rollout is finished
+   once every freezer is `installed`.
 
 A failed pass is logged and shown as `sync_error` in `GET /summary`; the next pass
 tries again.
@@ -55,6 +61,9 @@ defrost warms it a little. Both are computed when the API is asked.
 | `GET /summary` | Counts, software versions in use, time and error of the last pass |
 | `GET /software` | Installable software, as listed by the store API |
 | `GET /maintenance-requests?limit=` | Decided maintenance requests, newest first |
+| `POST /rollouts` | Start a rollout over `{"version", "freezer_ids"?}`; `201` with the rollout, `404` unknown version, `422` unknown freezer, `409` another rollout running |
+| `GET /rollouts` | The rollouts, newest first |
+| `GET /rollouts/{id}` | One rollout with each freezer's install state, `404` if unknown |
 | `GET /` | Dashboard |
 
 ## The fake store
