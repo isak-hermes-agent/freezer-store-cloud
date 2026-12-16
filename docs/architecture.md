@@ -7,7 +7,7 @@
 | Freezers | Ten freezers in the store. They measure temperature, install software and carry out maintenance. |
 | Store API | The only way to reach the freezers (`docs/store-api.md`). Hosted elsewhere; not ours to change. |
 | Store cloud (`storecloud`) | This service. Reads the freezers through the store API, keeps their history, decides maintenance requests, serves an HTTP API and a dashboard. |
-| SQLite | Freezers, readings and maintenance decisions. |
+| SQLite | Freezers, readings, maintenance decisions and rollouts. |
 | Fake store (`storecloud.fakestore`) | A stand-in for freezers and store API, for development and tests. |
 
 The service only makes outgoing calls to the store API. Nothing calls the service
@@ -22,6 +22,7 @@ except its own users, so it can run on a laptop.
 | `db.py` | Tables and `Database`, the only code that touches SQLAlchemy sessions. |
 | `sync.py` | Copies freezer states and new readings from the store API to the database. |
 | `maintenance.py` | Decides pending maintenance requests: checks the technician pass and the request. |
+| `rollout.py` | `RolloutEngine`: starts rollouts and carries each one out over the freezers. |
 | `app.py` | `create_app`, the HTTP API, the dashboard and `Worker`, the background loop. |
 | `static/index.html` | The dashboard: one page that reads the HTTP API. |
 | `fakestore/world.py` | `FakeStore`: the ten freezers and their behaviour. |
@@ -35,6 +36,9 @@ Every `POLL_INTERVAL_SECONDS` the `Worker` does one pass:
    are newer than the newest one stored.
 2. `Approver.run_once`: fetch the pending maintenance requests, decide each one,
    send the decision to the store API and record it.
+3. `RolloutEngine.run_once`: advance every running rollout one step — tell the
+   `pending` freezers to install, follow the rest, and finish a rollout once all its
+   freezers are `installed` (see `docs/rollouts.md`).
 
 A failed pass is logged and shown as `sync_error` in `GET /summary`; the next pass
 tries again.
@@ -55,6 +59,9 @@ defrost warms it a little. Both are computed when the API is asked.
 | `GET /summary` | Counts, software versions in use, time and error of the last pass |
 | `GET /software` | Installable software, as listed by the store API |
 | `GET /maintenance-requests?limit=` | Decided maintenance requests, newest first |
+| `POST /rollouts` | Start a rollout of one version; `201`, or `404`/`422`/`409` |
+| `GET /rollouts` | Rollouts, newest first |
+| `GET /rollouts/{id}` | One rollout with its freezers and their states |
 | `GET /` | Dashboard |
 
 ## The fake store
