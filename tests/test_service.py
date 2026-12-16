@@ -1,4 +1,5 @@
 """The service: what it reads from the store and what its own API returns."""
+import threading
 
 
 def test_freezers_after_a_pass(worker, client):
@@ -110,6 +111,33 @@ def test_only_one_rollout_runs_at_a_time(worker, client):
     worker.run_once()
     assert client.post("/rollouts", json={"version": "2.0.0"}).status_code == 201
     assert client.post("/rollouts", json={"version": "2.0.0", "freezer_ids": ["frys-01"]}).status_code == 409
+
+
+def test_duplicate_freezer_ids_are_refused_not_a_server_error(worker, client):
+    worker.run_once()
+    response = client.post("/rollouts", json={"version": "2.0.0", "freezer_ids": ["frys-01", "frys-01"]})
+    assert response.status_code == 422, response.text
+    assert client.get("/rollouts").json() == []   # nothing was created
+
+
+def test_concurrent_starts_yield_one_201_and_the_rest_409(worker, client):
+    worker.run_once()
+    results: list[int] = []
+    barrier = threading.Barrier(8)
+
+    def start(n: int) -> None:
+        barrier.wait()
+        response = client.post("/rollouts", json={"version": "2.0.0", "freezer_ids": [f"frys-{n:02d}"]})
+        results.append(response.status_code)
+
+    threads = [threading.Thread(target=start, args=(n,)) for n in range(1, 9)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert results.count(201) == 1, sorted(results)
+    assert results.count(409) == 7, sorted(results)
 
 
 def test_rollouts_are_listed_newest_first(worker, client, clock):

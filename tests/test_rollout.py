@@ -1,7 +1,9 @@
 """The rollout engine and its persistence, on the fake store and a controlled clock."""
+import threading
+
 import pytest
 
-from storecloud.rollout import RolloutRunning, UnknownFreezer, UnknownVersion
+from storecloud.rollout import DuplicateFreezer, RolloutRunning, UnknownFreezer, UnknownVersion
 
 NEW = "2.0.0"
 ALL = [f"frys-{n:02d}" for n in range(1, 11)]
@@ -73,10 +75,40 @@ def test_a_second_rollout_while_one_runs_is_refused(worker):
         worker.rollouts.start(NEW, ["frys-02"])
 
 
+def test_a_duplicate_freezer_is_refused(worker):
+    worker.run_once()
+    with pytest.raises(DuplicateFreezer):
+        worker.rollouts.start(NEW, ["frys-01", "frys-01"])
+
+
 def test_version_is_checked_before_freezer_ids(worker):
     worker.run_once()
     with pytest.raises(UnknownVersion):
         worker.rollouts.start("9.9.9", ["frys-99"])
+
+
+def test_concurrent_starts_leave_exactly_one_running_rollout(worker):
+    worker.run_once()
+    results: list[object] = []
+    barrier = threading.Barrier(8)
+
+    def start(freezer_id: str) -> None:
+        barrier.wait()
+        try:
+            results.append(worker.rollouts.start(NEW, [freezer_id]))
+        except RolloutRunning as refused:
+            results.append(refused)
+
+    threads = [threading.Thread(target=start, args=(f"frys-{n:02d}",)) for n in range(1, 9)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    started = [r for r in results if not isinstance(r, RolloutRunning)]
+    refused = [r for r in results if isinstance(r, RolloutRunning)]
+    assert len(started) == 1 and len(refused) == 7
+    assert len(worker.db.rollouts()) == 1
 
 
 # -- the engine advances a rollout -------------------------------------------------------

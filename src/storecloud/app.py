@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from storecloud.config import Settings
 from storecloud.db import Database, Freezer, Rollout
 from storecloud.maintenance import Approver
-from storecloud.rollout import RolloutEngine, RolloutRunning, UnknownFreezer, UnknownVersion
+from storecloud.rollout import DuplicateFreezer, RolloutEngine, RolloutRunning, UnknownFreezer, UnknownVersion
 from storecloud.storeapi import Software, StoreApi, StoreApiError, http_client
 from storecloud.sync import sync_freezers
 
@@ -231,6 +231,8 @@ def create_app(settings: Settings | None = None, store_api: StoreApi | None = No
         except UnknownVersion as error:
             raise HTTPException(404, str(error)) from error
         except UnknownFreezer as error:
+            raise HTTPException(422, str(error)) from error
+        except DuplicateFreezer as error:
             raise HTTPException(422, str(error)) from error
         except RolloutRunning as error:
             raise HTTPException(409, str(error)) from error
