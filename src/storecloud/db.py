@@ -56,6 +56,31 @@ class MaintenanceDecision(Base):
     decided_at: Mapped[float] = mapped_column(Float)
 
 
+class Rollout(Base):
+    """One decision to bring a set of freezers to one software version."""
+
+    __tablename__ = "rollouts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    version: Mapped[str] = mapped_column(String(32))
+    state: Mapped[str] = mapped_column(String(16))          # running | completed
+    created_at: Mapped[float] = mapped_column(Float)
+    finished_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class RolloutFreezer(Base):
+    """One freezer of a rollout, with its position in the rollout and its state."""
+
+    __tablename__ = "rollout_freezers"
+    __table_args__ = (UniqueConstraint("rollout_id", "freezer_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    rollout_id: Mapped[int] = mapped_column(ForeignKey("rollouts.id"), index=True)
+    freezer_id: Mapped[str] = mapped_column(String(64))
+    position: Mapped[int] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String(16))          # pending | sent | downloading | installing | installed
+
+
 class Database:
     def __init__(self, url: str):
         options: dict[str, Any] = {"connect_args": {"check_same_thread": False}} if url.startswith("sqlite") else {}
@@ -123,3 +148,50 @@ class Database:
                      .order_by(MaintenanceDecision.decided_at.desc(), MaintenanceDecision.request_id.desc())
                      .limit(limit))
             return list(session.scalars(query))
+
+    def create_rollout(self, version: str, freezer_ids: list[str], created_at: float) -> Rollout:
+        """A `running` rollout with one `pending` row per freezer, in the order given."""
+        with self.session() as session, session.begin():
+            rollout = Rollout(version=version, state="running", created_at=created_at, finished_at=None)
+            session.add(rollout)
+            session.flush()   # assign rollout.id before the rows that reference it
+            for position, freezer_id in enumerate(freezer_ids):
+                session.add(RolloutFreezer(rollout_id=rollout.id, freezer_id=freezer_id,
+                                           position=position, state="pending"))
+        return rollout
+
+    def rollout(self, rollout_id: int) -> Rollout | None:
+        with self.session() as session:
+            return session.get(Rollout, rollout_id)
+
+    def rollouts(self) -> list[Rollout]:
+        """Newest first."""
+        with self.session() as session:
+            return list(session.scalars(select(Rollout).order_by(Rollout.id.desc())))
+
+    def running_rollout(self) -> Rollout | None:
+        with self.session() as session:
+            return session.scalar(select(Rollout).where(Rollout.state == "running").order_by(Rollout.id))
+
+    def rollout_freezers(self, rollout_id: int) -> list[RolloutFreezer]:
+        """In the order the rollout listed them."""
+        with self.session() as session:
+            query = (select(RolloutFreezer).where(RolloutFreezer.rollout_id == rollout_id)
+                     .order_by(RolloutFreezer.position))
+            return list(session.scalars(query))
+
+    def set_rollout_freezer_state(self, rollout_freezer_id: int, state: str) -> None:
+        with self.session() as session, session.begin():
+            row = session.get(RolloutFreezer, rollout_freezer_id)
+            row.state = state
+
+    def finish_rollout(self, rollout_id: int, finished_at: float) -> None:
+        with self.session() as session, session.begin():
+            rollout = session.get(Rollout, rollout_id)
+            rollout.state, rollout.finished_at = "completed", finished_at
+
+    def update_freezer_software_version(self, freezer_id: str, version: str) -> None:
+        with self.session() as session, session.begin():
+            freezer = session.get(Freezer, freezer_id)
+            if freezer is not None:
+                freezer.software_version = version
