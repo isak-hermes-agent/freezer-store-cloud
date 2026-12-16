@@ -56,6 +56,32 @@ class MaintenanceDecision(Base):
     decided_at: Mapped[float] = mapped_column(Float)
 
 
+class Rollout(Base):
+    """One decision to bring a set of freezers to one software version."""
+
+    __tablename__ = "rollouts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    version: Mapped[str] = mapped_column(String(32))
+    state: Mapped[str] = mapped_column(String(16))            # running | completed
+    created_at: Mapped[float] = mapped_column(Float)          # Unix seconds (UTC)
+    finished_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class RolloutFreezer(Base):
+    """One freezer of one rollout, and how its install is going."""
+
+    __tablename__ = "rollout_freezers"
+    __table_args__ = (UniqueConstraint("rollout_id", "freezer_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    rollout_id: Mapped[int] = mapped_column(ForeignKey("rollouts.id"), index=True)
+    freezer_id: Mapped[str] = mapped_column(String(64))
+    position: Mapped[int] = mapped_column(Integer)            # order the operator gave
+    state: Mapped[str] = mapped_column(String(16))            # pending|sent|downloading|installing|installed
+    install_id: Mapped[str | None] = mapped_column(String(64), nullable=True)  # store API install id
+
+
 class Database:
     def __init__(self, url: str):
         options: dict[str, Any] = {"connect_args": {"check_same_thread": False}} if url.startswith("sqlite") else {}
@@ -123,3 +149,57 @@ class Database:
                      .order_by(MaintenanceDecision.decided_at.desc(), MaintenanceDecision.request_id.desc())
                      .limit(limit))
             return list(session.scalars(query))
+
+    def create_rollout(self, version: str, freezer_ids: list[str], now: float) -> Rollout:
+        """New rollout in state 'running' over freezer_ids, in that order (position 0..n),
+        every freezer starting in state 'pending'. Returns the stored Rollout."""
+        with self.session() as session, session.begin():
+            rollout = Rollout(version=version, state="running", created_at=now, finished_at=None)
+            session.add(rollout)
+            session.flush()   # assigns the id the freezers reference
+            for position, freezer_id in enumerate(freezer_ids):
+                session.add(RolloutFreezer(rollout_id=rollout.id, freezer_id=freezer_id,
+                                           position=position, state="pending", install_id=None))
+        return rollout
+
+    def rollout(self, rollout_id: int) -> Rollout | None:
+        with self.session() as session:
+            return session.get(Rollout, rollout_id)
+
+    def rollouts(self) -> list[Rollout]:
+        """Newest first (id desc)."""
+        with self.session() as session:
+            return list(session.scalars(select(Rollout).order_by(Rollout.id.desc())))
+
+    def running_rollout(self) -> Rollout | None:
+        """The rollout in state 'running', or None."""
+        with self.session() as session:
+            return session.scalar(select(Rollout).where(Rollout.state == "running").order_by(Rollout.id.desc()))
+
+    def rollout_freezers(self, rollout_id: int) -> list[RolloutFreezer]:
+        """By position asc."""
+        with self.session() as session:
+            query = (select(RolloutFreezer).where(RolloutFreezer.rollout_id == rollout_id)
+                     .order_by(RolloutFreezer.position))
+            return list(session.scalars(query))
+
+    def set_rollout_freezer_state(self, rollout_id: int, freezer_id: str, state: str,
+                                  install_id: str | None = None) -> None:
+        """Sets `state`; sets `install_id` only when a value is given."""
+        with self.session() as session, session.begin():
+            row = session.scalar(select(RolloutFreezer).where(RolloutFreezer.rollout_id == rollout_id,
+                                                              RolloutFreezer.freezer_id == freezer_id))
+            if row is None:
+                return
+            row.state = state
+            if install_id is not None:
+                row.install_id = install_id
+
+    def finish_rollout(self, rollout_id: int, now: float) -> None:
+        """state='completed', finished_at=now."""
+        with self.session() as session, session.begin():
+            rollout = session.get(Rollout, rollout_id)
+            if rollout is None:
+                return
+            rollout.state = "completed"
+            rollout.finished_at = now
